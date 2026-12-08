@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.hardware.ConsumerIrManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -54,7 +56,8 @@ class MainActivity : Activity() {
         addRow(root, "quick", "n0", "guide")
         addRow(root, "volup", "info", "chup")
         addRow(root, "voldn", "mute", "chdn")
-        addRow(root, "menu", "home", "search")
+        addRow(root, "menu", "options", "home")
+        addRow(root, "search", "browser", null)
 
         root.addView(DPadView(this).apply {
             onPress = { id -> fire(id) }
@@ -171,6 +174,7 @@ class MainActivity : Activity() {
             setText(String.format("%02X", currentCode(b)))
             setSelection(text.length)
         }
+        var dlg: AlertDialog? = null
         fun step(delta: Int) {
             val v = ((parseHex(input.text.toString(), 0xFF) ?: 0) + delta) and 0xFF
             input.setText(String.format("%02X", v))
@@ -197,18 +201,154 @@ class MainActivity : Activity() {
             })
             addView(input)
             addView(buttons)
+            addView(Button(context).apply {
+                text = "Auto-scan for this button"
+                isAllCaps = false
+                setOnClickListener {
+                    dlg?.dismiss()
+                    scanCode(b)
+                }
+            })
         }
-        AlertDialog.Builder(this)
+        dlg = AlertDialog.Builder(this)
             .setTitle(b.label)
             .setView(body)
             .setPositiveButton("Save") { _, _ ->
                 val v = parseHex(input.text.toString(), 0xFF)
-                if (v != null) prefs.edit().putInt(b.id, v).apply()
-                else Toast.makeText(this, "Enter a hex value 00-FF", Toast.LENGTH_SHORT).show()
+                val owner = if (v != null) takenCodes(b.id)[v] else null
+                if (v == null) Toast.makeText(this, "Enter a hex value 00-FF", Toast.LENGTH_SHORT).show()
+                else if (owner != null) Toast.makeText(this, hex(v) + " is already used by " + owner.label, Toast.LENGTH_LONG).show()
+                else prefs.edit().putInt(b.id, v).apply()
             }
             .setNeutralButton("Reset") { _, _ -> prefs.edit().remove(b.id).apply() }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    /** Codes already taken by another button: confirmed Toshiba basics plus anything the user saved. */
+    private val knownIds = setOf(
+        "power", "timer", "mute", "volup", "voldn", "chup", "chdn",
+        "source", "home", "menu", "options", "netflix", "browser",
+        "n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9"
+    )
+
+    private fun takenCodes(except: String): Map<Int, Btn> {
+        val m = HashMap<Int, Btn>()
+        for (other in ALL_BUTTONS) {
+            if (other.id == except) continue
+            if (prefs.contains(other.id)) m[prefs.getInt(other.id, other.code)] = other
+            else if (other.id in knownIds) m[other.code] = other
+        }
+        return m
+    }
+
+    private fun scanCode(b: Btn) {
+        val taken = takenCodes(b.id)
+        val codes = (0..255).filter { it !in taken }
+        if (codes.isEmpty()) return
+        val handler = Handler(Looper.getMainLooper())
+        var running = true
+        val startAt = codes.indexOfFirst { it >= currentCode(b) }
+        var pos = (if (startAt < 0) 0 else startAt) - 1
+
+        val status = TextView(this).apply {
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+        }
+        val pauseBtn = Button(this).apply { text = "Pause"; isAllCaps = false }
+        lateinit var tick: Runnable
+
+        fun show() {
+            val c = codes[pos.coerceIn(0, codes.size - 1)]
+            status.text = b.label + "\nCode " + hex(c) + "  (" + (pos + 1) + " of " + codes.size + ")"
+        }
+        tick = Runnable {
+            if (running) {
+                if (pos < codes.size - 1) {
+                    pos++
+                    send(currentAddress(), codes[pos])
+                    show()
+                    handler.postDelayed(tick, 800)
+                } else {
+                    running = false
+                    status.text = "Tried every remaining code. Nothing left."
+                    pauseBtn.text = "Start over"
+                }
+            }
+        }
+        pauseBtn.setOnClickListener {
+            if (running) {
+                running = false
+                handler.removeCallbacks(tick)
+                pauseBtn.text = "Resume"
+            } else {
+                if (pos >= codes.size - 1) pos = -1
+                running = true
+                pauseBtn.text = "Pause"
+                handler.post(tick)
+            }
+        }
+        val backBtn = Button(this).apply {
+            text = "Back"
+            isAllCaps = false
+            setOnClickListener {
+                running = false
+                handler.removeCallbacks(tick)
+                pauseBtn.text = "Resume"
+                pos = (pos - 1).coerceAtLeast(0)
+                send(currentAddress(), codes[pos])
+                show()
+            }
+        }
+        val resendBtn = Button(this).apply {
+            text = "Resend"
+            isAllCaps = false
+            setOnClickListener {
+                if (pos >= 0) send(currentAddress(), codes[pos])
+            }
+        }
+
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(TextView(context).apply {
+                text = "Watch the TV. The moment it reacts to " + b.label +
+                    ", tap Pause, use Back/Resend to find the exact code, then Save. " +
+                    "Codes used by other buttons are skipped. Other codes may open menus on the TV; press Exit on the TV remote if that happens."
+                textSize = 12f
+            })
+            addView(status)
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(pauseBtn, weightParams())
+                addView(backBtn, weightParams())
+                addView(resendBtn, weightParams())
+            })
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Auto-scan: " + b.label)
+            .setView(body)
+            .setPositiveButton("Save this code", null)
+            .setNegativeButton("Close", null)
+            .create()
+        dialog.setOnDismissListener {
+            running = false
+            handler.removeCallbacks(tick)
+        }
+        dialog.show()
+        // override so tapping Save does not dismiss when nothing has been sent yet
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if (pos < 0) {
+                Toast.makeText(this, "Nothing sent yet", Toast.LENGTH_SHORT).show()
+            } else {
+                val c = codes[pos]
+                prefs.edit().putInt(b.id, c).apply()
+                Toast.makeText(this, b.label + " = " + hex(c) + " saved", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+        }
+        handler.post(tick)
     }
 
     private fun editAddress(label: Button) {
